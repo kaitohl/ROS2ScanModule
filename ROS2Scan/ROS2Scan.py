@@ -1,15 +1,13 @@
 import logging, os, sys, time, json
 from pathlib import Path
-from tokenize import String
 from typing import Annotated, Optional
 
-from numpy import disp
 import vtk
 from vtk.util.numpy_support import vtk_to_numpy, numpy_to_vtk
 from vtk import VTK_POINTS
-from std_msgs.msg import String
 
 import slicer
+import qt
 from slicer.i18n import tr as _
 from slicer.i18n import translate
 from slicer.ScriptedLoadableModule import *
@@ -18,33 +16,13 @@ from slicer.parameterNodeWrapper import (
     parameterNodeWrapper,
     WithinRange,
 )
-try:
-    import open3d as o3d
-except ImportError:
-    slicer.util.pip_install('open3d')
-    import open3d as o3d
-    
-try:
-    import numpy as np
-except ImportError:
-    slicer.util.pip_install('numpy')
-    import numpy as np
-    
-try:
-    import lkh
-except ImportError:
-    slicer.util.pip_install('lkh')
+import numpy as np
 
-try:
-    from python_tsp.heuristics import solve_tsp_lin_kernighan
-    from python_tsp.distances import tsplib_distance_matrix
-except ImportError:
-    slicer.util.pip_install('python-tsp')
-    
-    from python_tsp.heuristics import solve_tsp_lin_kernighan
-    from python_tsp.distances import tsplib_distance_matrix
-    
 from slicer import vtkMRMLScalarVolumeNode
+
+# Optional imports for ROS2 kinematics (imported lazily where needed)
+# from geometry_msgs.msg import Pose, Point, Quaternion
+# from tf_transformations import quaternion_from_matrix
 
 #
 # ROS2Scan
@@ -171,6 +149,17 @@ class ROS2ScanWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._parameterNode = None
         self._parameterNodeGuiTag = None
         self.data = None
+        self.robot = None
+        self.planGroupName = ""
+        self.tipLink = ""
+        self.scanJointSolutions = []
+        self.scanTrajectorySegments = []
+        self.scanPreviewPoints = []
+        self.scanPoses = []
+        self.scanPreviewTimer = None
+        self.scanPreviewIndex = 0
+        self.scanPoseMarkers = []
+        self.scanPoseMarkerVisuals = []
 
     def setup(self) -> None:
         """Called when the user opens the module the first time and the widget is initialized."""
@@ -181,6 +170,9 @@ class ROS2ScanWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         uiWidget = slicer.util.loadUI(self.resourcePath("UI/ROS2Scan.ui"))
         self.layout.addWidget(uiWidget)
         self.ui = slicer.util.childWidgetVariables(uiWidget)
+        self.ui.topicname.setText("/camera/camera/depth/color/points")
+        
+        
 
         # Set scene in MRML widgets. Make sure that in Qt designer the top-level qMRMLWidget's
         # "mrmlSceneChanged(vtkMRMLScene*)" signal in is connected to each MRML widget's.
@@ -204,8 +196,8 @@ class ROS2ScanWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.ui.cropButton.connect("clicked(bool)", self.onCropButton)
         self.ui.tspButton.connect("clicked(bool)", self.ontspButton)
         self.ui.downsampleButton.connect("clicked(bool)", self.onDownsampleButton)
-        self.ui.rostopicButton.connect("clicked(bool)", self.onROStopic)
-        self.ui.executepushButton.connect("clicked(bool)", self.onexecutebutton)
+        self.ui.rostopicButton.connect("toggled(bool)", self.onTogglePathVisualization)
+        self.ui.trajectoryButton.connect("clicked(bool)", self.onTrajectoryButton)
         
         # Make sure parameter node is initialized (needed for module reload)
         self.initializeParameterNode()
@@ -291,6 +283,15 @@ class ROS2ScanWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def onConnectButton(self) -> None:
         TOPIC = self.ui.topicname.text
+        
+        # Check if topic name is valid (non-empty)
+        if not TOPIC or not TOPIC.strip():
+            slicer.util.errorDisplay(
+                "Please enter a ROS2 topic name before connecting.",
+                windowTitle="Slicer ↔ ROS2"
+            )
+            return
+
         try:
             rosLogic = slicer.util.getModuleLogic('ROS2')
             rosNode = rosLogic.GetDefaultROS2Node()
@@ -300,23 +301,46 @@ class ROS2ScanWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return
 
         try:
-            subPointCloud2 = self.logic.get_or_create_subscriber(rosNode, TOPIC, msg_type="PointCloud2")
+            subPointCloud2 = self.logic.get_or_create_subscriber(rosNode, TOPIC, msg_type="PolyData")
         except Exception as e:
             slicer.util.errorDisplay(f"Failed to create/find subscriber for:\n{TOPIC}\n\n{e}",
                                     windowTitle="Slicer ↔ ROS2")
             return
 
-        # Get last message
-        pointCloudData = subPointCloud2.GetLastMessage()  
+        # Wait for first message to arrive (with timeout)
+        max_wait = 5.0  # 5 second timeout
+        wait_interval = 0.2
+        elapsed = 0.0
+        
+        print(f"[DEBUG] Waiting for messages on {TOPIC}...")
+        
+        while elapsed < max_wait:
+            qt.QApplication.processEvents()
+            pointCloudData = subPointCloud2.GetLastMessage()
             
-        if pointCloudData.GetNumberOfPoints() == 0:
-            slicer.util.errorDisplay(f"No point cloud data received on topic:\n{TOPIC}",
-                                    windowTitle="Slicer ↔ ROS2")
-            return
+            if pointCloudData is not None:
+                num_points = pointCloudData.GetNumberOfPoints()
+                if num_points > 0:
+                    print(f"[DEBUG] ✓ Received {num_points} points on {TOPIC}")
+                    break
+                    
+            time.sleep(wait_interval)
+            elapsed += wait_interval
         else:
-            slicer.util.infoDisplay(f"Point cloud data received on topic:\n{TOPIC}\nNumber of points: {pointCloudData.GetNumberOfPoints()}",
-                                    windowTitle="Slicer ↔ ROS2")
-            self.data = pointCloudData
+            # Timeout occurred
+            pointCloudData = subPointCloud2.GetLastMessage()
+            if pointCloudData is None:
+                msg = f"No point cloud message received on topic:\n{TOPIC}\n\nWaited {max_wait:.1f}s with no response."
+            else:
+                num_pts = pointCloudData.GetNumberOfPoints()
+                msg = f"Point cloud messages received but empty (0 points) on topic:\n{TOPIC}\n\nWaited {max_wait:.1f}s. Check topic/bridge configuration."
+            slicer.util.errorDisplay(msg, windowTitle="Slicer ↔ ROS2")
+            return
+        
+        # Success: we have data
+        self.data = pointCloudData
+        slicer.util.infoDisplay(f"Connected! Received {pointCloudData.GetNumberOfPoints()} points.\n\nClick 'Point Cloud' to display.",
+                                windowTitle="Slicer ↔ ROS2")
             
     def onPointCloudButton(self) -> None:
         self.logic.extract_and_display(self.data)
@@ -454,13 +478,275 @@ class ROS2ScanWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
 
     def ontspButton(self) -> None:
-        print("tsp button clicked")
-        try:
-            perm, length = self.logic.solve_tsp_on_cropped_node('PointCloud_ROI_Downsampled')
-            slicer.util.infoDisplay(f"TSP solved, length={length:.3f}, points={len(perm)}", windowTitle="TSP")
-        except Exception as e:
-            slicer.util.errorDisplay(f"TSP failed: {e}", windowTitle="TSP")
+    
+        rosLogic = slicer.util.getModuleLogic("ROS2")
+        rosNode = rosLogic.GetDefaultROS2Node()
         
+        motionLogic = slicer.util.getModuleLogic("ROS2MotionControl")
+        paramNode = motionLogic.getParameterNode()
+        
+        motionControlNode = slicer.mrmlScene.GetNodeByID(paramNode.motionControlNodeID)
+        robotID = paramNode.robotNodeID
+        robotNode = slicer.mrmlScene.GetNodeByID(robotID)
+        
+        
+        rootTipLinks = None
+        for _ in range(50):
+            slicer.app.processEvents()
+            rootTipLinks = robotNode.FindRootAndTipLinks()
+            if rootTipLinks and len(rootTipLinks) >= 2:
+                break
+            time.sleep(0.2)
+
+ 
+
+        rootLink, tipLink = rootTipLinks[:2]
+        rootTransform = motionLogic.findRobotTransforms(rootLink, goal=True)
+
+        MARKER_Z_OFFSET_MM = -400.0
+        PATH_X_MM = 90.0
+        PATH_Y_MM = 90.0
+        PLANNING_TIME_SEC = 15.0
+        
+
+        # Build a Python list of built-in 3D pose markers
+        # ---------------------------------------------------------------------------
+        def wait_for_joint_state(joint_names, timeout_sec=5.0):
+            deadline = time.time() + float(timeout_sec)
+            while time.time() < deadline:
+                slicer.app.processEvents()
+                rosLogic.Spin()
+                joint_values = motionLogic.GetCurrentJointState(joint_names)
+                if joint_values and len(joint_values) == len(joint_names):
+                    return list(joint_values)
+                time.sleep(0.05)
+            return []
+
+
+        def create_marker_visuals(markers, radius_mm=6.0):
+            if not markers:
+                return None
+
+            sphere = vtk.vtkSphereSource()
+            sphere.SetRadius(float(radius_mm))
+            sphere.SetThetaResolution(20)
+            sphere.SetPhiResolution(20)
+            sphere.Update()
+
+            visualNodes = []
+            for i, marker in enumerate(markers):
+                visualNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", f"{marker.GetName()}_Visual")
+                visualNode.SetAndObservePolyData(sphere.GetOutput())
+
+                displayNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelDisplayNode", f"{marker.GetName()}_Visual_Display")
+                displayNode.SetColor(0.0, 0.8, 0.3)
+                displayNode.SetOpacity(0.9)
+                displayNode.SetVisibility3D(True)
+                displayNode.SetVisibility2D(True)
+                visualNode.SetAndObserveDisplayNodeID(displayNode.GetID())
+
+                # Parent visual geometry to the marker transform so it follows marker edits.
+                visualNode.SetAndObserveTransformNodeID(marker.GetID())
+                visualNodes.append(visualNode)
+
+            return visualNodes
+
+
+        jointNames = list(robotNode.GetJoints())
+        liveJointValues = wait_for_joint_state(jointNames)
+        if not liveJointValues:
+            raise RuntimeError(
+                "Did not receive a valid /joint_states message within timeout. "
+                "Verify the robot driver or state publisher is running, then retry."
+            )
+
+        startJointValues = []
+        startJointNamesForPlanning = []
+        startStateSource = "MoveIt current state (from live /joint_states)"
+        markerAnchorJointValues = list(liveJointValues)
+        markerAnchorSource = "current tip pose"
+
+        anchorPoseRoot = vtk.vtkMatrix4x4()
+        if robotNode.ComputeKDLFK(markerAnchorJointValues, anchorPoseRoot, tipLink) is None:
+            raise RuntimeError("Failed to compute FK for marker anchor joint state.")
+
+        rootWorld = vtk.vtkMatrix4x4()
+        rootTransform.GetMatrixTransformToWorld(rootWorld)
+
+        anchorPose = vtk.vtkMatrix4x4()
+        vtk.vtkMatrix4x4.Multiply4x4(rootWorld, anchorPoseRoot, anchorPose)
+
+
+        def pose_with_offset(sourceMatrix, dxMm, dyMm, dzMm):
+            matrix = vtk.vtkMatrix4x4()
+            matrix.DeepCopy(sourceMatrix)
+            matrix.SetElement(0, 3, matrix.GetElement(0, 3) + dxMm)
+            matrix.SetElement(1, 3, matrix.GetElement(1, 3) + dyMm)
+            matrix.SetElement(2, 3, matrix.GetElement(2, 3) + dzMm)
+            return matrix
+
+
+        def pose_facing_down_with_offset(sourceMatrix, dxMm, dyMm, dzMm):
+            """
+            Like pose_with_offset, but the resulting pose always points straight down,
+            regardless of the source matrix's orientation. Only the source's position
+            is used as the base to offset from.
+            """
+            matrix = vtk.vtkMatrix4x4()
+            matrix.Identity()
+
+            # Same downward-orientation convention as makeScanTargetPose().
+            matrix.SetElement(0, 0, -1.0)
+            matrix.SetElement(1, 1,  1.0)
+            matrix.SetElement(2, 2, -1.0)
+
+            matrix.SetElement(0, 3, sourceMatrix.GetElement(0, 3) + dxMm)
+            matrix.SetElement(1, 3, sourceMatrix.GetElement(1, 3) + dyMm)
+            matrix.SetElement(2, 3, sourceMatrix.GetElement(2, 3) + dzMm)
+
+            return matrix
+
+        loweredAnchorPose = pose_with_offset(anchorPose, 0.0, 0.0, MARKER_Z_OFFSET_MM)
+        poseMarkers = [
+            motionLogic.CreatePoseMarker("PathPose_0", anchorPose),
+            motionLogic.CreatePoseMarker("PathPose_1", pose_facing_down_with_offset(loweredAnchorPose, 0.0, 0.0, 0.0)),
+            motionLogic.CreatePoseMarker("PathPose_2", pose_facing_down_with_offset(loweredAnchorPose, PATH_X_MM, 0.0, 0.0)),
+            motionLogic.CreatePoseMarker("PathPose_3", pose_facing_down_with_offset(loweredAnchorPose, PATH_X_MM, PATH_Y_MM, 0.0)),
+            motionLogic.CreatePoseMarker("PathPose_4", pose_facing_down_with_offset(loweredAnchorPose, 0.0, PATH_Y_MM, 0.0)),
+        ]
+        
+        markerVisualNodes = create_marker_visuals(poseMarkers)
+
+        print("Created pose markers:")
+        for marker in poseMarkers:
+            print("  ", marker.GetName())
+        if markerVisualNodes:
+            print(f"Created {len(markerVisualNodes)} marker visuals (spheres attached to transforms).")
+        print(f"Start state source: {startStateSource}")
+        print(f"Path starts at {markerAnchorSource}, then lowers before XY motion.")
+        print(f"PathPose_1 is {abs(MARKER_Z_OFFSET_MM):.0f} mm below PathPose_0.")
+        print(
+            "Pose markers are visible; 3D editor widgets are hidden. "
+            "Set marker.GetDisplayNode().SetEditorVisibility(True) to edit one interactively."
+        )
+
+
+        # ---------------------------------------------------------------------------
+        # Plan a Cartesian trajectory through all marker poses
+        # ---------------------------------------------------------------------------
+        trajectory = motionLogic.PlanMoveItCartesianTrajectoryFromPoseMarkers(
+            motionControlNode=motionControlNode,
+            groupName=paramNode.planningGroup,
+            poseMarkers=poseMarkers,
+            relativeToNode=rootTransform,
+            robotNode=robotNode,
+            eefStepMeters=0.01,
+            jumpThreshold=0.0,
+            avoidCollisions=True,
+            velocityScaling=0.5,
+            accelerationScaling=0.5,
+            planningTimeSec=PLANNING_TIME_SEC,
+            startJointNames=startJointNamesForPlanning,
+            startJointValues=startJointValues,
+        )
+        fraction = motionControlNode.GetLastCartesianPathFraction()
+        if trajectory is None:
+            print(f"MoveIt Cartesian path fraction: {fraction:.3f}")
+            print("MoveIt did not return a usable Cartesian trajectory.")
+            print("Try enabling one marker's editor widget and moving the marker closer to PathPose_0.")
+        else:
+            pointCount = len(trajectory.GetJointTrajectory().GetPoints())
+            print(f"MoveIt Cartesian path fraction: {fraction:.3f}")
+            print(f"Trajectory points: {pointCount}")
+            if fraction < 0.99:
+                print("Warning: MoveIt planned only a partial Cartesian path.")
+
+            slicer.util.selectModule("ROS2MotionControl")
+            motionWidget = slicer.util.getModuleWidget("ROS2MotionControl")
+
+            if motionWidget.loadPlannedTrajectory(trajectory, enableExecute=True, lockPlanning=True):
+                print("Trajectory loaded into the Motion Control GUI.")
+                pathNode = motionWidget.addPlannedTrajectoryPolyline()
+                if pathNode:
+                    print(f"End-effector path displayed as: {pathNode.GetName()}")
+                print("Plan controls are temporarily locked to avoid overwriting this external trajectory.")
+                print("Use Preview, the scrubber, or Execute from the Motion Control module.")
+
+
+
+        # print("tsp button clicked")
+        # try:
+        #     perm, length = self.logic.solve_tsp_on_cropped_node('PointCloud_ROI_Downsampled')
+        #     slicer.util.infoDisplay(f"TSP solved, length={length:.3f}, points={len(perm)}", windowTitle="TSP")
+        # except Exception as e:
+        #     slicer.util.errorDisplay(f"TSP failed: {e}", windowTitle="TSP")
+        #     return
+
+        # # --- Build ordered world-coordinate scan points from TSP order ---
+        # try:
+        #     node = slicer.util.getNode('PointCloud_ROI_Downsampled')
+        #     if node is None:
+        #         raise RuntimeError("Downsampled point cloud node 'PointCloud_ROI_Downsampled' not found. Run Downsample first.")
+
+        #     pd = node.GetPolyData()
+        #     n = pd.GetNumberOfPoints()
+        #     if n == 0:
+        #         raise RuntimeError("Downsampled point cloud has no points")
+
+        #     pts = vtk_to_numpy(pd.GetPoints().GetData()).astype(float)
+
+        #     world_pts = []
+        #     transformNodeID = node.GetTransformNodeID()
+        #     mat = vtk.vtkMatrix4x4()
+        #     if transformNodeID:
+        #         tnode = slicer.mrmlScene.GetNodeByID(transformNodeID)
+        #         if tnode:
+        #             tnode.GetMatrixTransformToWorld(mat)
+        #     else:
+        #         mat.Identity()
+
+        #     for idx in perm:
+        #         p = pts[int(idx)]
+        #         x, y, z = p[0], p[1], p[2]
+        #         wx = mat.GetElement(0,0)*x + mat.GetElement(0,1)*y + mat.GetElement(0,2)*z + mat.GetElement(0,3)
+        #         wy = mat.GetElement(1,0)*x + mat.GetElement(1,1)*y + mat.GetElement(1,2)*z + mat.GetElement(1,3)
+        #         wz = mat.GetElement(2,0)*x + mat.GetElement(2,1)*y + mat.GetElement(2,2)*z + mat.GetElement(2,3)
+        #         world_pts.append([float(wx), float(wy), float(wz)])
+
+        #     self.scanPointsWorldMm = world_pts
+
+        # except Exception as e:
+        #     slicer.util.errorDisplay(f"Failed to compute ordered scan points: {e}", windowTitle="TSP Poses")
+        #     return
+
+        # # --- Build a pose marker directly at each scan point (no anchor waypoint needed) ---
+        # STANDOFF_MM = 50.0  # distance to stand off the surface along tool Z
+
+        # try:
+        #     motionLogic = slicer.util.getModuleLogic("ROS2MotionControl")
+
+        #     poseMarkers = self.logic.createScanPoseMarkers(
+        #         motionLogic, world_pts, standoffMm=STANDOFF_MM
+        #     )
+
+        #     self.scanPoseMarkers = poseMarkers
+        #     self.scanPoseMarkerVisuals = []  # no per-point visuals anymore
+
+        #     print(f"Created {len(poseMarkers)} pose markers (hidden, pointing down):")
+        #     for marker in poseMarkers:
+        #         print("  ", marker.GetName())
+
+        #     slicer.util.infoDisplay(
+        #         f"Created {len(poseMarkers)} scan pose markers, pointing straight down "
+        #         f"(standoff {STANDOFF_MM:.0f} mm).\n"
+        #         f"Markers are hidden (no per-point widgets/visuals) for performance. "
+        #         f"Run Trajectory to plan.",
+        #         windowTitle="TSP Poses"
+        #     )
+
+        # except Exception as e:
+        #     slicer.util.errorDisplay(f"Failed to build scan pose markers: {e}", windowTitle="TSP Poses")
+
     def onDownsampleButton(self) -> None:
     # 1) Source ROI
         try:
@@ -485,6 +771,15 @@ class ROS2ScanWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         #    K = round(1 / keep_fraction). e.g., 0.25 -> K=4 (keep every 4th point)
         K = int(round(1.0 / keep_fraction))
         K = max(1, K)
+
+        try:
+            import open3d as o3d
+        except ImportError as exc:
+            slicer.util.errorDisplay(
+                f"Open3D is not available in this Slicer session.\n\n{exc}",
+                windowTitle="Downsample ROI"
+            )
+            return
 
         # Get NumPy points and build O3D cloud
         pts = vtk_to_numpy(poly.GetPoints().GetData()).astype(float)
@@ -536,115 +831,122 @@ class ROS2ScanWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             windowTitle="Downsample ROI"
         )
         
-    def onROStopic(self) -> None:
-        # 1) Collect ordered world points (already in robot/world frame)
+    def onTogglePathVisualization(self) -> None:
         try:
-            pts_world = self.logic.collect_tsp_points_world()
-            # Convert pts_world to meters
-            pts_world = [(x/1000.0, y/1000.0, z/1000.0) for (x,y,z) in pts_world]
-        except Exception as e:
-            slicer.util.errorDisplay(f"No ordered points: {e}", windowTitle="Slicer ↔ ROS2")
-            return
-        if not pts_world:
-            slicer.util.errorDisplay("Ordered path is empty.", windowTitle="Slicer ↔ ROS2")
-            return
-
-        # 2) ROS2 node
-        try:
-            rosLogic = slicer.util.getModuleLogic('ROS2')
-            rosNode  = rosLogic.GetDefaultROS2Node()
-        except Exception as e:
-            slicer.util.errorDisplay(f"ROS2 not available.\n\n{e}", windowTitle="Slicer ↔ ROS2")
-            return
-
-        # 3) Get or create a DoubleArray publisher on /ordered_points
-        topic = "/ordered_points"
-        pub = None
-        # Try to reuse an existing DoubleArray publisher for this topic
-        it = slicer.mrmlScene.GetNodes().NewIterator(); it.InitTraversal()
-        while not it.IsDoneWithTraversal():
-            n = it.GetCurrentObject(); it.GoToNextItem()
-            if n.GetClassName().startswith("vtkMRMLROS2PublisherDoubleArrayNode"):
-                # topic name can usually be obtained via attribute or GetTopic()
-                t = None
-                if hasattr(n, "GetTopic"):
-                    try: t = n.GetTopic()
-                    except Exception: t = None
-                if t is None:
-                    # fallback to attributes some builds use
-                    for key in ("ROS2PublisherTopic","ROS2Topic","Topic"):
-                        if n.HasAttribute(key):
-                            t = n.GetAttribute(key); break
-                if t == topic:
-                    pub = n
-                    break
-
-        if pub is None:
-            pub = rosNode.CreateAndAddPublisherNode('vtkMRMLROS2PublisherDoubleArrayNode', topic)
-            if pub is None:
-                slicer.util.errorDisplay(f"Could not create DoubleArray publisher for {topic}", windowTitle="Slicer ↔ ROS2")
+            pathNode = slicer.util.getNode('TSP_PathLine')
+            if pathNode is None:
+                slicer.util.infoDisplay("No path visualization found. Run TSP first.", windowTitle="Toggle Path")
                 return
-
-        # 4) Build vtkDoubleArray: flattened [x0,y0,z0,x1,y1,z1,...]
-        arr = np.asarray(pts_world, dtype=float).reshape(-1)  # shape -> (N*3,)
-        vtk_arr = numpy_to_vtk(arr, deep=True)  # VTK_DOUBLE by default
-
-        # 5) Publish
-        try:
-            pub.Publish(vtk_arr)
+            displayNode = pathNode.GetDisplayNode()
+            if displayNode:
+                checked = bool(self.ui.rostopicButton.checked)
+                displayNode.SetVisibility(checked)
+                status = "shown" if checked else "hidden"
+                print(f"[ROS2Scan] Path visualization {status}.")
         except Exception as e:
-            slicer.util.errorDisplay(f"Publish failed: {e}", windowTitle="Slicer ↔ ROS2")
+            slicer.util.errorDisplay(f"Failed to toggle path visualization: {e}", windowTitle="Toggle Path")
+
+    def onTrajectoryButton(self) -> None:
+        # Plan a MoveIt Cartesian trajectory through the stored TSP poses.
+        if not self.scanPoseMarkers:
+            slicer.util.errorDisplay("No ordered scan poses available. Run TSP first.", windowTitle="Trajectory")
             return
 
-        slicer.util.infoDisplay(
-            f"✓ Published {len(pts_world)} points to {topic} as Float64MultiArray (flat xyz triplets).",
-            windowTitle="Slicer ↔ ROS2"
-        )
+        # Setup motion control parameters
+        motionLogic = slicer.util.getModuleLogic("ROS2MotionControl")
+        paramNode = motionLogic.getParameterNode()
+        rosLogic = slicer.util.getModuleLogic("ROS2")
+        motionControlNode = slicer.mrmlScene.GetNodeByID(paramNode.motionControlNodeID)
         
-    def onexecutebutton(self) -> None:
-        try:
-            rosLogic = slicer.util.getModuleLogic('ROS2')
-            rosNode  = rosLogic.GetDefaultROS2Node()
-        except Exception as e:
-            slicer.util.errorDisplay(f"ROS2 not available.\n\n{e}", windowTitle="Slicer ↔ ROS2")
+        if not motionControlNode:
+            slicer.util.errorDisplay("Motion control parameter node not found. Open ROS2MotionControl and click Use first.", windowTitle="Trajectory")
             return
-
-        topic_name = '/execute_preplanned_trajectory'
-        node_class = 'vtkMRMLROS2PublisherStringNode'
-
-        # Check if a publisher for this topic already exists in the MRML scene
-        existing_pub = None
-        for node in slicer.mrmlScene.GetNodesByClass(node_class):
-            if node.GetTopicName() == topic_name:
-                existing_pub = node
+        
+        robotID = paramNode.robotNodeID
+        if not robotID:
+            slicer.util.errorDisplay("No robot node found in motion control parameters. Open ROS2MotionControl and click Use first.", windowTitle="Trajectory")
+            return
+        
+        robotNode = slicer.mrmlScene.GetNodeByID(robotID)
+        rootTipLinks = None
+        for _ in range(50):
+            slicer.app.processEvents()
+            rootTipLinks = robotNode.FindRootAndTipLinks()
+            if rootTipLinks and len(rootTipLinks) >= 2:
                 break
+            time.sleep(0.2)
 
-        # Use existing publisher if found; otherwise, create a new one
-        if existing_pub:
-            pub = existing_pub
-        else:
-            pub = rosNode.CreateAndAddPublisherNode(node_class, topic_name)
-            if pub is None:
-                slicer.util.errorDisplay(
-                    f"Could not create String publisher for {topic_name}",
-                    windowTitle="Slicer ↔ ROS2"
-                )
-                return
+        if not rootTipLinks or len(rootTipLinks) < 2:
+            raise RuntimeError(
+                "Could not resolve robot root/tip links within timeout. "
+                "Verify robot_state_publisher and TF are running."
+            )
 
-        # Publish trigger (empty or whitespace string)
-        try:
-            pub.Publish("")  # empty string as trigger
-        except Exception as e:
-            slicer.util.errorDisplay(f"Publish failed: {e}", windowTitle="Slicer ↔ ROS2")
-            return
+        rootLink, tipLink = rootTipLinks[:2]
+        rootTransform = motionLogic.findRobotTransforms(rootLink, goal=True)           
+        
+        jointNames = list(robotNode.GetJoints())
+        liveJointValues = wait_for_joint_state(jointNames)
+        if not liveJointValues:
+            raise RuntimeError(
+                "Did not receive a valid /joint_states message within timeout. "
+                "Verify the robot driver or state publisher is running, then retry."
+            )
 
-        slicer.util.infoDisplay(
-            f"Sent execute trigger to {topic_name}.",
-            windowTitle="Execute pre-planned trajectory"
+        startJointValues = []   
+        startJointNamesForPlanning = []   
+        
+        rootWorld = vtk.vtkMatrix4x4()
+        rootTransform.GetMatrixTransformToWorld(rootWorld)
+        
+        trajectory = motionLogic.PlanMoveItCartesianTrajectoryFromPoseMarkers(
+            motionControlNode=motionControlNode,
+            groupName=paramNode.planningGroup,
+            poseMarkers=self.scanPoseMarkers,
+            relativeToNode=rootTransform,
+            robotNode=robotNode,
+            eefStepMeters=0.01,
+            jumpThreshold=0.0,
+            avoidCollisions=True,
+            velocityScaling=0.5,
+            accelerationScaling=0.5,
+            planningTimeSec=paramNode.planningTimeSec,
+            startJointNames=startJointNamesForPlanning,
+            startJointValues=startJointValues,
         )
+        fraction = motionControlNode.GetLastCartesianPathFraction()
+        if trajectory is None:
+            print(f"MoveIt Cartesian path fraction: {fraction:.3f}")
+            print("MoveIt did not return a usable Cartesian trajectory.")
+            print("Try enabling one marker's editor widget and moving the marker closer to PathPose_0.")
+        else:
+            pointCount = len(trajectory.GetJointTrajectory().GetPoints())
+            print(f"MoveIt Cartesian path fraction: {fraction:.3f}")
+            print(f"Trajectory points: {pointCount}")
+            if fraction < 0.99:
+                print("Warning: MoveIt planned only a partial Cartesian path.")
 
-        
-        
+            slicer.util.selectModule("ROS2MotionControl")
+            motionWidget = slicer.util.getModuleWidget("ROS2MotionControl")
+
+            if motionWidget.loadPlannedTrajectory(trajectory, enableExecute=True, lockPlanning=True):
+                print("Trajectory loaded into the Motion Control GUI.")
+                pathNode = motionWidget.addPlannedTrajectoryPolyline()
+                if pathNode:
+                    print(f"End-effector path displayed as: {pathNode.GetName()}")
+                print("Plan controls are temporarily locked to avoid overwriting this external trajectory.")
+                print("Use Preview, the scrubber, or Execute from the Motion Control module.")
+    
+    def wait_for_joint_state(joint_names, timeout_sec=5.0):
+        deadline = time.time() + float(timeout_sec)
+        while time.time() < deadline:
+            slicer.app.processEvents()
+            rosLogic.Spin()
+            joint_values = motionLogic.GetCurrentJointState(joint_names)
+            if joint_values and len(joint_values) == len(joint_names):
+                return list(joint_values)
+            time.sleep(0.05)
+        return []   
         
 class ROS2ScanLogic(ScriptedLoadableModuleLogic):
     """This class should implement all the actual
@@ -701,12 +1003,12 @@ class ROS2ScanLogic(ScriptedLoadableModuleLogic):
         stopTime = time.time()
         logging.info(f"Processing completed in {stopTime-startTime:.2f} seconds")
         
-    def get_or_create_subscriber(self, rosNode, topic, msg_type='PointCloud2'):
+    def get_or_create_subscriber(self, rosNode, topic, msg_type='PolyData'):
         """
         Return an existing subscriber for `topic` if available, otherwise create one.
         - rosNode: the value returned by rosLogic.GetDefaultROS2Node()
         - topic: topic string, e.g. '/camera/camera/depth/color/points'
-        - msg_type: message type name expected by CreateAndAddSubscriberNode (default 'PointCloud2')
+        - msg_type: message type name expected by CreateAndAddSubscriberNode (default 'PolyData')
         """
         # 1) Try rosNode-provided lookup methods (if present)
         # Try a few plausible method names without assuming any one exists.
@@ -738,21 +1040,47 @@ class ROS2ScanLogic(ScriptedLoadableModuleLogic):
         """
         Extract and display the point cloud data.
         """
+        try:
+            import open3d as o3d
+        except ImportError as exc:
+            raise ImportError(f"open3d is not available in this Slicer session: {exc}") from exc
+
+        progressDialog = qt.QProgressDialog("Extracting point cloud...", "Cancel", 0, 100, slicer.util.mainWindow())
+        progressDialog.setWindowTitle("ROS2Scan")
+        progressDialog.setWindowModality(qt.Qt.WindowModal)
+        progressDialog.setMinimumDuration(0)
+        progressDialog.setAutoClose(False)
+        progressDialog.setAutoReset(False)
+        progressDialog.setValue(0)
+        qt.QApplication.processEvents()
+
+        def update_progress(value, message=None):
+            if message:
+                progressDialog.setLabelText(message)
+            progressDialog.setValue(value)
+            qt.QApplication.processEvents()
+            if progressDialog.wasCanceled:
+                raise RuntimeError("Point cloud extraction was canceled")
+
         # Create numpy array to hold point data
         numPoints = pointCloudData.GetNumberOfPoints()
+        update_progress(5, f"Preparing {numPoints} points...")
         points_array = np.zeros((numPoints, 3))
         print("test")
         for i in range(numPoints):
             points_array[i] = pointCloudData.GetPoint(i)
+        update_progress(30, "Scaling point coordinates...")
         # Convert units from meters to millimeters (Realsense records in meters)
 
         points_array *= 1000.0
         
         print("test2")
+        update_progress(45, "Building Open3D point cloud...")
         # Create Open3D point cloud
         pcd = o3d.geometry.PointCloud()  
         pcd.points = o3d.utility.Vector3dVector(points_array)  
 
+        update_progress(60, "Clustering and filtering points...")
         # Apply DBSCAN clustering  
         labels = np.array(pcd.cluster_dbscan(eps=20, min_points=10))  
         
@@ -770,6 +1098,7 @@ class ROS2ScanLogic(ScriptedLoadableModuleLogic):
 
         filtered_points = points_array[kept_mask]
         
+        update_progress(75, "Rebuilding VTK model data...")
         # Convert back to vtkPoints  
         filteredVtkPoints = vtk.vtkPoints()  
         for point in filtered_points:  
@@ -791,9 +1120,28 @@ class ROS2ScanLogic(ScriptedLoadableModuleLogic):
         displayNode = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLModelDisplayNode')  
         modelNode.SetAndObserveDisplayNodeID(displayNode.GetID())  
         displayNode.SetVisibility(True)  
+
+        update_progress(90, "Centering the 3D view...")
+        try:
+            layoutManager = slicer.app.layoutManager()
+            for index in range(layoutManager.threeDViewCount):
+                threeDView = layoutManager.threeDWidget(index).threeDView()
+                threeDView.resetFocalPoint()
+                threeDView.resetCamera()
+                threeDView.forceRender()
+        except Exception:
+            pass
+
+        update_progress(100, "Extraction complete")
+        progressDialog.close()
     
     def create_tsp_with_lkh(self, filename, name, points):
         """Create TSP file using LKH library - WORKING VERSION"""
+        try:
+            import lkh
+        except ImportError as exc:
+            raise ImportError(f"lkh is not available in this Slicer session: {exc}") from exc
+
         problem = lkh.LKHProblem()
         problem.name = name
         problem.type = "TSP"
@@ -812,6 +1160,10 @@ class ROS2ScanLogic(ScriptedLoadableModuleLogic):
         Solve a TSP over the points of a model node using python-tsp (no TSPLIB files).
         Returns (perm, length). Creates/updates a 'TSP_Path' markups node with the ordered points.
         """
+        try:
+            from python_tsp.heuristics import solve_tsp_lin_kernighan
+        except ImportError as exc:
+            raise ImportError(f"python-tsp is not available in this Slicer session: {exc}") from exc
 
         # 1) Fetch points
         node = slicer.util.getNode(nodeName)
@@ -929,42 +1281,329 @@ class ROS2ScanLogic(ScriptedLoadableModuleLogic):
             pts.append([float(p[0]), float(p[1]), float(p[2])])
         return pts
     
-    # def find_publisher_by_topic(self, rosNode, topic: str):
-    #     # Try common lookup methods if available
-    #     for name in ("GetPublisherNodeByTopic", "GetPublisherByTopic",
-    #                 "FindPublisherNodeByTopic", "FindPublisherByTopic"):
-    #         fn = getattr(rosNode, name, None)
-    #         if callable(fn):
-    #             try:
-    #                 node = fn(topic)
-    #                 if node:
-    #                     return node
-    #             except Exception:
-    #                 pass
-    #     # Fallback: linear scan
-    #     try:
-    #         n = rosNode.GetNumberOfPublisherNodes()
-    #         for i in range(n):
-    #             pub = rosNode.GetNthPublisherNode(i)
-    #             if hasattr(pub, "GetTopic") and pub.GetTopic() == topic:
-    #                 return pub
-    #     except Exception:
-    #         pass
-    #     return None
+    def createScanPoseMarkers(self, motionLogic, world_pts, standoffMm=50.0, namePrefix="ScanPose_"):
+            """
+            Create one CreatePoseMarker transform node per point, all sharing the
+            same 'pointing straight down' orientation formula (makeScanTargetPose).
+            Batched to avoid per-node scene/GUI overhead with large point counts.
+            """
+            poseMarkers = []
 
-    # def get_or_create_doubletable_pub(self, rosNode, topic: str):
-    #     pub = self.find_publisher_by_topic(rosNode, topic)
-    #     if pub is not None:
-    #         return pub
-    #     # Create one if none found
-    #     pub = rosNode.CreateAndAddPublisherNode("DoubleTable", topic)
-    #     # Some builds return None if it already exists; re-scan once more
-    #     if pub is None:
-    #         pub = self.find_publisher_by_topic(rosNode, topic)
-    #     return pub
+            # 1) Don't record each node individually on the undo stack.
+            wasUndoEnabled = slicer.mrmlScene.GetUndoFlag()
+            slicer.mrmlScene.SetUndoOff()
 
+            # 2) Batch scene events so Slicer doesn't re-render/update the GUI per node.
+            slicer.mrmlScene.StartState(slicer.mrmlScene.BatchProcessState)
+            try:
+                for i, wp in enumerate(world_pts):
+                    targetPose = self.makeScanTargetPose(wp, standoffMm=standoffMm)
+                    marker = motionLogic.CreatePoseMarker(f"{namePrefix}{i}", targetPose)
+                    if marker is None:
+                        raise RuntimeError(f"Failed to create pose marker {namePrefix}{i}")
+
+                    # 3) Immediately hide the interactive widget - you don't need to
+                    # see/edit 50 markers individually, this is what actually kills perf.
+                    dispNode = marker.GetDisplayNode()
+                    if dispNode:
+                        dispNode.SetEditorVisibility(False)
+                        dispNode.SetVisibility(False)
+
+                    poseMarkers.append(marker)
+            finally:
+                slicer.mrmlScene.EndState(slicer.mrmlScene.BatchProcessState)
+                if wasUndoEnabled:
+                    slicer.mrmlScene.SetUndoOn()
+
+            return poseMarkers
+
+
+    def create_marker_visuals(markers, radius_mm=6.0):
+        if not markers:
+            return None
+
+        sphere = vtk.vtkSphereSource()
+        sphere.SetRadius(float(radius_mm))
+        sphere.SetThetaResolution(20)
+        sphere.SetPhiResolution(20)
+        sphere.Update()
+
+        visualNodes = []
+        for i, marker in enumerate(markers):
+            visualNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", f"{marker.GetName()}_Visual")
+            visualNode.SetAndObservePolyData(sphere.GetOutput())
+
+            displayNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelDisplayNode", f"{marker.GetName()}_Visual_Display")
+            displayNode.SetColor(0.0, 0.8, 0.3)
+            displayNode.SetOpacity(0.9)
+            displayNode.SetVisibility3D(True)
+            displayNode.SetVisibility2D(True)
+            visualNode.SetAndObserveDisplayNodeID(displayNode.GetID())
+
+            # Parent visual geometry to the marker transform so it follows marker edits.
+            visualNode.SetAndObserveTransformNodeID(marker.GetID())
+            visualNodes.append(visualNode)
+
+        return visualNodes      
+    
+    
+    def pose_with_offset(sourceMatrix, dxMm, dyMm, dzMm):
+        matrix = vtk.vtkMatrix4x4()
+        matrix.DeepCopy(sourceMatrix)
+        matrix.SetElement(0, 3, matrix.GetElement(0, 3) + dxMm)
+        matrix.SetElement(1, 3, matrix.GetElement(1, 3) + dyMm)
+        matrix.SetElement(2, 3, matrix.GetElement(2, 3) + dzMm)
+        return matrix    
+        
+    
+    def computeScanIKSolutions(
+        self,
+        robot,
+        orderedPointsMm,
+        tipLink,
+        initialSeed,
+        standoffMm=120.0,
+        ikTimeout=0.05,
+    ):
+        """
+        Compute IK for every ordered scan point.
+
+        The first point uses initialSeed.
+        Each next point uses the previous successful IK solution.
+        """
+        if robot is None:
+            raise RuntimeError("Robot node is invalid.")
+
+        if not orderedPointsMm:
+            raise RuntimeError("No ordered scan points found. Run TSP first.")
+
+        jointSolutions = []
+        currentSeed = list(initialSeed) if initialSeed else []
+
+        for i, pointMm in enumerate(orderedPointsMm):
+            targetPose = self.makeScanTargetPose(
+                pointMm=pointMm,
+                standoffMm=standoffMm,
+            )
+
+            resultStr = robot.FindIKmoveit(
+                targetPose,
+                tipLink,
+                currentSeed,
+                ikTimeout,
+            )
+
+            solution = self.parseIKResult(resultStr)
+
+            if solution is None:
+                raise RuntimeError(
+                    f"IK failed at scan point {i + 1}/{len(orderedPointsMm)}.\n\n"
+                    f"Point: [{pointMm[0]:.2f}, {pointMm[1]:.2f}, {pointMm[2]:.2f}] mm"
+                )
+
+            jointSolutions.append(solution)
+            currentSeed = solution
+
+        print(f"[ROS2Scan] IK succeeded for {len(jointSolutions)} points.")
+        return jointSolutions
+    
+    
+    def makeScanTargetPose(self, pointMm, standoffMm=120.0):
+        """
+        Create target pose for one scan point.
+
+        pointMm is in Slicer/world mm.
+        standoffMm=120 matches the old C++ behavior of point[2] + 0.12 m.
+        """
+        x, y, z = pointMm
+
+        targetPose = vtk.vtkMatrix4x4()
+        targetPose.Identity()
+
+        # 180 degrees about Y-axis.
+        # Equivalent quaternion: x=0, y=1, z=0, w=0.
+        targetPose.SetElement(0, 0, -1.0)
+        targetPose.SetElement(1, 1,  1.0)
+        targetPose.SetElement(2, 2, -1.0)
+
+        targetPose.SetElement(0, 3, float(x))
+        targetPose.SetElement(1, 3, float(y))
+        targetPose.SetElement(2, 3, float(z) + float(standoffMm))
+
+        return targetPose
+
+    def parseIKResult(self, resultStr):
+        """
+        Parse comma-separated joint values returned by robot.FindIKmoveit().
+        """
+        if not resultStr or not str(resultStr).strip():
+            return None
+
+        try:
+            values = [float(x) for x in str(resultStr).split(",")]
+        except ValueError:
+            return None
+
+        return values if values else None
+
+
+
+    def planScanTrajectorySegments(
+        self,
+        robot,
+        groupName,
+        jointSolutions,
+        startJointValues,
+        velocityScaling=0.2,
+        accelerationScaling=0.2,
+        planningTimeSec=2.0,
+    ):
+        """
+        Plan point-to-point MoveIt trajectories.
+
+        Segment 0: startJointValues -> jointSolutions[0]
+        Segment 1: jointSolutions[0] -> jointSolutions[1]
+        Segment 2: jointSolutions[1] -> jointSolutions[2]
+        ...
+        """
+        if robot is None:
+            raise RuntimeError("Robot node is invalid.")
+
+        if not groupName:
+            raise RuntimeError("MoveIt planning group is empty.")
+
+        if not jointSolutions:
+            raise RuntimeError("No IK solutions available for trajectory planning.")
+
+        if not startJointValues:
+            raise RuntimeError("No start joint values available.")
+
+        if not hasattr(robot, "PlanMoveItTrajectoryFromStartJSON"):
+            raise RuntimeError(
+                "Missing C++ method:\n\n"
+                "robot.PlanMoveItTrajectoryFromStartJSON(...)\n\n"
+                "This is required so each segment can start from the previous IK solution."
+            )
+
+        trajectorySegments = []
+        currentStart = list(startJointValues)
+
+        for i, goalJoints in enumerate(jointSolutions):
+            resultJson = robot.PlanMoveItTrajectoryFromStartJSON(
+                groupName,
+                currentStart,
+                goalJoints,
+                velocityScaling,
+                accelerationScaling,
+                planningTimeSec,
+            )
+
+            if not resultJson or str(resultJson).strip() == "{}":
+                raise RuntimeError(
+                    f"MoveIt planning failed at segment {i + 1}/{len(jointSolutions)}."
+                )
+
+            try:
+                segment = json.loads(resultJson)
+            except Exception as e:
+                raise RuntimeError(
+                    f"Could not parse trajectory JSON at segment {i + 1}:\n\n{e}"
+                )
+
+            if "points" not in segment or len(segment["points"]) == 0:
+                raise RuntimeError(
+                    f"MoveIt returned an empty trajectory at segment {i + 1}."
+                )
+
+            trajectorySegments.append(segment)
+            currentStart = list(goalJoints)
+
+        print(f"[ROS2Scan] Planning succeeded for {len(trajectorySegments)} segments.")
+        return trajectorySegments
 
        
+    def flattenTrajectorySegments(self, trajectorySegments):
+        """
+        Convert multiple planned trajectory segments into one preview list.
+        """
+        previewPoints = []
+
+        for segIndex, segment in enumerate(trajectorySegments):
+            points = segment.get("points", [])
+
+            for pointIndex, trajPoint in enumerate(points):
+                # Avoid duplicate boundary points between segments.
+                if segIndex > 0 and pointIndex == 0:
+                    continue
+
+                previewPoints.append(trajPoint)
+
+        return previewPoints
+    
+    def updateGoalRobotFromJoints(self, robot, jointValues):
+        """
+        Update goal robot transforms using FK.
+        Same concept as ROS2MotionControlLogic.updategoalTransformsFromJointsKDL().
+        """
+        if not robot or not jointValues:
+            return False
+
+        try:
+            segments = robot.GetSegments()
+        except Exception as e:
+            print(f"[ROS2Scan] Could not get robot segments: {e}")
+            return False
+
+        for linkName in segments:
+            try:
+                fkMatrix = vtk.vtkMatrix4x4()
+                result = robot.ComputeLocalTransform(jointValues, fkMatrix, linkName)
+
+                if result is None:
+                    continue
+
+                goalTransform = self.findGoalTransformForLink(linkName)
+                if goalTransform:
+                    goalTransform.SetMatrixTransformToParent(fkMatrix)
+
+            except Exception as e:
+                print(f"[ROS2Scan] Could not update goal transform for {linkName}: {e}")
+
+        return True    
+    
+
+    def findGoalTransformForLink(self, linkName):
+        """
+        Find the goal transform created by CreateGoalStateRobot().
+        """
+        scene = slicer.mrmlScene
+        prefix = f"{linkName}_model_"
+        candidates = []
+
+        for i in range(scene.GetNumberOfNodesByClass("vtkMRMLModelNode")):
+            model = scene.GetNthNodeByClass(i, "vtkMRMLModelNode")
+            if not model:
+                continue
+
+            modelName = model.GetName() or ""
+
+            if modelName.startswith(prefix) and modelName.endswith("_goal"):
+                indexText = modelName[len(prefix):-5]
+                if indexText.isdigit():
+                    candidates.append((int(indexText), model))
+
+        if candidates:
+            candidates.sort(key=lambda x: x[0])
+            parent = candidates[0][1].GetParentTransformNode()
+            if parent:
+                return parent
+
+        try:
+            return slicer.util.getNode(f"{linkName}_goal_transform")
+        except Exception:
+            return None
+        
+    
 #
 # ROS2ScanTest
 #

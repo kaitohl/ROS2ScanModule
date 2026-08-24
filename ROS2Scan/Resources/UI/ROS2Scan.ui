@@ -89,9 +89,12 @@
        </widget>
       </item>
       <item row="4" column="2">
-       <widget class="QPushButton" name="rostopicButton">
+       <widget class="QCheckBox" name="rostopicButton">
         <property name="text">
          <string>Preview Path</string>
+        </property>
+        <property name="checked">
+         <bool>false</bool>
         </property>
        </widget>
       </item>
@@ -105,17 +108,17 @@
         </property>
        </widget>
       </item>
+    <item row="5" column="2">
+     <widget class="QPushButton" name="trajectoryButton">
+      <property name="text">
+       <string>Trajectory</string>
+      </property>
+     </widget>
+    </item>
       <item row="2" column="2">
        <widget class="QPushButton" name="downsampleButton">
         <property name="text">
          <string>Downsample</string>
-        </property>
-       </widget>
-      </item>
-      <item row="5" column="2">
-       <widget class="QPushButton" name="executepushButton">
-        <property name="text">
-         <string>Execute</string>
         </property>
        </widget>
       </item>
